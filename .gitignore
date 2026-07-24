@@ -1,0 +1,24 @@
+# Виртуальное окружение
+.venv/
+venv/
+
+# Сборка PyInstaller
+build/
+dist/
+*.manifest
+
+# Кеш Python
+__pycache__/
+*.pyc
+
+# Среда разработки
+.idea/
+.vscode/
+
+# Данные времени выполнения (генерируются программой)
+updates_cache/
+updates/
+access.log
+access.log.*
+mirror_state.txt
+config.json
