@@ -24,6 +24,7 @@ import logging
 import os
 import queue
 import re
+import socket
 import sys
 import threading
 import time
@@ -32,7 +33,7 @@ import webbrowser
 import zipfile
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
-from tkinter import scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext
 
 import requests
 from flask import Flask, Response, request, send_file
@@ -44,6 +45,25 @@ APP_AUTHOR = "Илья Мохов, Городская больница №2 г. 
 # XML-ответ областного сервера на запрос /checkupdates.
 XML_BOOLEAN = '<boolean xmlns="http://schemas.microsoft.com/2003/10/Serialization/">{value}</boolean>'
 
+# Шаблон файла настроек обновлений РМИС (Vitacard). Подставляется адрес этого ПК.
+RMIS_CONFIG_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <appSettings>
+    <add key="UpdateMutexName" value="B0587FAE-7CBE-40c6-8514-8CC9AEC2AD37"/>
+    <add key="AppFolder" value=".."/>
+    <add key="AppExecutable" value="AKUZ.UserArm.exe"/>
+    <add key="TempFolder" value="Temp"/>
+    <!-- <add key="ServerUri" value="tcp://192.168.100.3:32768/AKUZUpdate.rem"/> -->
+    <add key="DefaultCulture" value="ru-RU"/>
+    <!--Адрес сервера обновлений, для работы по http-->
+    <add key="ServerAddress" value="http://{ip}:{port}"/>
+  </appSettings>
+</configuration>
+"""
+
+# Имя файла настроек обновлений по умолчанию.
+RMIS_CONFIG_FILENAME = "AKUZ.UpdateUtility.exe.config"
+
 
 # --------------------------------------------------------------------------- #
 #   Пути и конфигурация
@@ -54,6 +74,91 @@ def get_application_path() -> str:
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.abspath(__file__))
+
+
+def resource_path(name: str) -> str:
+    """Путь к упакованному ресурсу (в frozen-режиме — во временной папке PyInstaller)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def get_primary_ip() -> str | None:
+    """Адрес интерфейса, через который есть маршрут к областному серверу.
+
+    Именно в этой подсети работают рабочие станции врачей, поэтому такой адрес —
+    самый правильный. UDP-сокет ничего не отправляет, только выбирает исходящий IP.
+    """
+    host = MAIN_SERVER_URL.split("//", 1)[-1].split(":", 1)[0].split("/", 1)[0]
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((host or "8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        if not ip.startswith("127."):
+            return ip
+    except socket.error:
+        pass
+    return None
+
+
+def get_local_ips() -> list[str]:
+    """Список IPv4-адресов этого ПК в локальной сети (без loopback)."""
+    ips: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ips.add(info[4][0])
+    except socket.error:
+        pass
+    primary = get_primary_ip()
+    if primary:
+        ips.add(primary)
+    return sorted(ip for ip in ips if not ip.startswith("127."))
+
+
+def _ip_rank(ip: str) -> int:
+    """Приоритет адреса (чем меньше — тем лучше). 192.168.* важнее 10.62.*."""
+    if ip.startswith("192.168.56."):
+        return 90  # виртуальный адаптер VirtualBox — в самый конец
+    if ip.startswith("192.168."):
+        return 0
+    if ip.startswith("10.62."):
+        return 1
+    if ip.startswith("10."):
+        return 2
+    if ip.startswith("172."):
+        return 3
+    return 4
+
+
+def pick_best_ip(ips: list[str]) -> str:
+    """Выбирает адрес для рабочих станций.
+
+    Приоритет: 192.168.* → 10.62.* → 10.* → 172.* → прочие. Виртуальные адаптеры
+    (VirtualBox 192.168.56.*) отодвигаются в конец. Среди адресов одного ранга
+    предпочитается интерфейс с маршрутом к областному серверу.
+    """
+    primary = get_primary_ip()
+    candidates = [ip for ip in {*ips, primary} if ip and not ip.startswith("127.")]
+    if not candidates:
+        return "127.0.0.1"
+    # Сортируем: сначала по рангу, затем маршрутный адрес вперёд, затем по значению.
+    candidates.sort(key=lambda ip: (_ip_rank(ip), 0 if ip == primary else 1, ip))
+    return candidates[0]
+
+
+def find_vitacard_update_dir() -> str | None:
+    """Пытается найти папку …\\Vitacard\\Update для подсказки при сохранении конфига."""
+    roots = [
+        os.environ.get("SystemDrive", "C:") + os.sep,
+        "D:" + os.sep,
+        os.path.join(os.path.expanduser("~"), "Desktop"),
+        os.path.expanduser("~"),
+    ]
+    for root in roots:
+        candidate = os.path.join(root, "Vitacard", "Update")
+        if os.path.isdir(candidate):
+            return candidate
+    return None
 
 
 BASE_DIR = get_application_path()
@@ -481,14 +586,27 @@ class MirrorGUI:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         root.title(f"{APP_NAME} v{APP_VERSION}")
-        root.geometry("780x560")
-        root.minsize(640, 460)
+        root.geometry("800x600")
+        root.minsize(680, 500)
         root.configure(bg=self.COLOR_BG)
 
+        # Иконка окна (заголовок и панель задач).
+        try:
+            root.iconbitmap(resource_path("icon.ico"))
+        except tk.TclError:
+            pass  # если иконки нет — не критично
+
+        # Определяем адрес этого ПК для настройки рабочих станций.
+        self.local_ip = pick_best_ip(get_local_ips())
+        self.server_url = f"http://{self.local_ip}:{LOCAL_PORT}"
+
+        # Футер закрепляется снизу ДО журнала, чтобы журнал растягивался в
+        # середине и не выдавливал кнопки/подпись за нижнюю границу окна.
         self._build_header()
         self._build_status_panel()
-        self._build_log_panel()
+        self._build_address_panel()
         self._build_footer()
+        self._build_log_panel()
 
         # Периодическое обновление интерфейса.
         self.root.after(200, self._drain_log_queue)
@@ -536,6 +654,47 @@ class MirrorGUI:
         value_lbl.pack(anchor="w", pady=(2, 0))
         return value_lbl
 
+    def _build_address_panel(self) -> None:
+        """Панель с адресом этого ПК и кнопкой генерации файла настроек РМИС."""
+        panel = tk.Frame(self.root, bg=self.COLOR_PANEL,
+                         highlightbackground=self.COLOR_ACCENT, highlightthickness=1)
+        panel.pack(fill="x", padx=16, pady=6)
+        inner = tk.Frame(panel, bg=self.COLOR_PANEL)
+        inner.pack(fill="x", padx=14, pady=10)
+
+        left = tk.Frame(inner, bg=self.COLOR_PANEL)
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            left, text="АДРЕС ЭТОГО ПК — ВПИШИТЕ В НАСТРОЙКИ ОБНОВЛЕНИЯ РМИС",
+            font=("Segoe UI", 8), fg=self.COLOR_MUTED, bg=self.COLOR_PANEL,
+        ).pack(anchor="w")
+        ip_color = self.COLOR_ACCENT if not self.local_ip.startswith("127.") else self.COLOR_WARN
+        self.lbl_address = tk.Label(
+            left, text=self.server_url, font=("Consolas", 15, "bold"),
+            fg=ip_color, bg=self.COLOR_PANEL,
+        )
+        self.lbl_address.pack(anchor="w", pady=(2, 0))
+        if self.local_ip.startswith("127."):
+            tk.Label(
+                left, text="⚠ Сетевой адрес не найден — проверьте подключение к локальной сети.",
+                font=("Segoe UI", 8), fg=self.COLOR_WARN, bg=self.COLOR_PANEL,
+            ).pack(anchor="w")
+
+        buttons = tk.Frame(inner, bg=self.COLOR_PANEL)
+        buttons.pack(side="right")
+        tk.Button(
+            buttons, text="Копировать адрес", command=self._copy_address,
+            font=("Segoe UI", 9), bg=self.COLOR_BG, fg=self.COLOR_TEXT,
+            activebackground=self.COLOR_ACCENT, relief="flat", padx=10, pady=5,
+            cursor="hand2", borderwidth=0,
+        ).pack(side="left")
+        tk.Button(
+            buttons, text="Сгенерировать файл настроек РМИС", command=self._generate_config,
+            font=("Segoe UI Semibold", 9), bg=self.COLOR_ACCENT, fg="#0d1b2a",
+            activebackground=self.COLOR_OK, relief="flat", padx=12, pady=5,
+            cursor="hand2", borderwidth=0,
+        ).pack(side="left", padx=(8, 0))
+
     def _build_log_panel(self) -> None:
         wrapper = tk.Frame(self.root, bg=self.COLOR_BG)
         wrapper.pack(fill="both", expand=True, padx=16, pady=6)
@@ -555,8 +714,9 @@ class MirrorGUI:
         self.log_widget.tag_config("ERROR", foreground=self.COLOR_ERR)
 
     def _build_footer(self) -> None:
+        # side="bottom" резервирует место у нижней кромки окна.
         footer = tk.Frame(self.root, bg=self.COLOR_BG)
-        footer.pack(fill="x", padx=16, pady=(4, 12))
+        footer.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
 
         tk.Button(
             footer, text="Открыть папку кеша", command=self._open_cache_folder,
@@ -571,10 +731,11 @@ class MirrorGUI:
             cursor="hand2", borderwidth=0,
         ).pack(side="left", padx=(8, 0))
 
+        # Подпись автора отдельной строкой снизу — на узком окне не наедет на кнопки.
         tk.Label(
             footer, text=f"Автор: {APP_AUTHOR}", font=("Segoe UI", 8),
-            fg=self.COLOR_MUTED, bg=self.COLOR_BG,
-        ).pack(side="right")
+            fg=self.COLOR_MUTED, bg=self.COLOR_BG, anchor="e",
+        ).pack(side="right", fill="x", expand=True)
 
     # ---- периодические обновления ------------------------------------------
 
@@ -633,6 +794,53 @@ class MirrorGUI:
         self.log_widget.delete("1.0", "end")
         self.log_widget.configure(state="disabled")
 
+    def _copy_address(self) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.server_url)
+        LOG.info(f"Адрес {self.server_url} скопирован в буфер обмена.")
+
+    def _generate_config(self) -> None:
+        """Создаёт файл настроек обновлений РМИС с адресом этого ПК."""
+        if self.local_ip.startswith("127."):
+            messagebox.showwarning(
+                APP_NAME,
+                "Не удалось определить сетевой адрес этого ПК.\n"
+                "Подключите компьютер к локальной сети здания и повторите."
+            )
+            return
+
+        xml = RMIS_CONFIG_TEMPLATE.format(ip=self.local_ip, port=LOCAL_PORT)
+        path = filedialog.asksaveasfilename(
+            title="Сохранить файл настроек обновлений РМИС",
+            initialdir=find_vitacard_update_dir() or BASE_DIR,
+            initialfile=RMIS_CONFIG_FILENAME,
+            defaultextension=".config",
+            filetypes=[("Файл настроек", "*.config"), ("XML", "*.xml"), ("Все файлы", "*.*")],
+        )
+        if not path:
+            return
+
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(xml)
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"Не удалось сохранить файл:\n{exc}")
+            return
+
+        LOG.info(f"Создан файл настроек РМИС: {path} (адрес {self.server_url})")
+        messagebox.showinfo(
+            APP_NAME,
+            "Файл настроек обновлений РМИС создан:\n"
+            f"{path}\n\n"
+            "Что делать дальше:\n"
+            "1. Скопируйте этот файл на рабочую станцию врача в папку «Update»,\n"
+            "   которая находится внутри папки «Vitacard» (…\\Vitacard\\Update\\).\n"
+            "2. Если файл настроек там уже есть — замените его этим.\n"
+            "3. Запустите обновление РМИС: теперь оно будет брать обновления\n"
+            "   с этого сервера-зеркала.\n\n"
+            f"Адрес сервера обновлений: {self.server_url}"
+        )
+
 
 # --------------------------------------------------------------------------- #
 #   Точка входа
@@ -647,6 +855,8 @@ def start_background_threads() -> None:
 def main() -> None:
     STATE.set_latest_version(get_last_known_version())
     LOG.info(f"{APP_NAME} v{APP_VERSION} запускается на порту {LOCAL_PORT}…")
+    local_ip = pick_best_ip(get_local_ips())
+    LOG.info(f"Адрес для рабочих станций: http://{local_ip}:{LOCAL_PORT}")
     start_background_threads()
 
     root = tk.Tk()
